@@ -1,0 +1,92 @@
+# bot2.py
+import os
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from google import genai
+from google.genai import types
+from fastmcp import Client as MCPClient
+from dotenv import load_dotenv
+
+from mcp_server import mcp
+
+load_dotenv()
+
+app = FastAPI()
+
+GEMINI_KEY = os.getenv("GEMINI_API_KEY")
+if not GEMINI_KEY:
+    raise ValueError("❌ Missing GEMINI_API_KEY in .env file")
+
+gemini_client = genai.Client(api_key=GEMINI_KEY)
+
+class ChatRequest(BaseModel):
+    prompt: str
+
+@app.get("/")
+def home():
+    return {"status": "Online", "message": "Send a POST request to /api/chat"}
+
+@app.post("/api/chat")
+async def chat_endpoint(request: ChatRequest):
+    try:
+        async with MCPClient(mcp) as mcp_client:
+            
+            # 1. Fetch available tools directly as a list
+            tools_list = await mcp_client.list_tools()
+            
+            # 2. Format MCP tools for Gemini (iterating directly over tools_list)
+            gemini_tools = [
+                {
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.inputSchema
+                }
+                for tool in tools_list
+            ]
+
+            # 3. Call Gemini model
+            initial_response = gemini_client.models.generate_content(
+                model="gemini-2.5-flash",
+                contents=request.prompt,
+                config=types.GenerateContentConfig(
+                    tools=[{"function_declarations": gemini_tools}]
+                )
+            )
+
+            # 4. Handle Tool Execution
+            if initial_response.function_calls:
+                call = initial_response.function_calls[0]
+                print(f"🤖 [Gemini Called Tool]: {call.name} with args {call.args}")
+
+                mcp_result = await mcp_client.call_tool(
+                    name=call.name,
+                    arguments=call.args
+                )
+
+                final_response = gemini_client.models.generate_content(
+                    model="gemini-2.5-flash",
+                    contents=[
+                        {"role": "user", "parts": [{"text": request.prompt}]},
+                        {"role": "model", "parts": [{"function_call": call}]},
+                        {
+                            "role": "user",
+                            "parts": [{
+                                "function_response": {
+                                    "name": call.name,
+                                    "response": {"output": mcp_result.content}
+                                }
+                            }]
+                        }
+                    ]
+                )
+                return {"result": final_response.text}
+
+            return {"result": initial_response.text}
+
+    except Exception as e:
+        print(f"❌ Error: {str(e)}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="127.0.0.1", port=5000)
